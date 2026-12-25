@@ -1,0 +1,143 @@
+name: Retry xDrip4iOS build
+
+on:
+  schedule:
+    # UTC, spread across US overnight hours and the weekend.
+    - cron: '29 7 * * 1'
+    - cron: '17 6 * * 2'
+    - cron: '41 9 * * 4'
+    - cron: '23 8 * * 6'
+    - cron: '13 3 * * 0'
+    - cron: '53 11 * * 0'
+  workflow_dispatch:
+    inputs:
+      preview:
+        description: Preview the decision without retrying or disabling the workflow
+        type: boolean
+        default: true
+
+concurrency:
+  group: retry-xdrip-build-88
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  retry:
+    if: github.repository == 'lazar75-org/xdripswift' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+      PREVIEW: ${{ github.event_name == 'workflow_dispatch' && inputs.preview }}
+    steps:
+      - name: Retry Build only after a hosted runner allocation failure
+        run: |
+          node --input-type=module <<'JS'
+          import { appendFileSync } from 'node:fs';
+
+          const buildWorkflow = 'build_xdrip.yml';
+          const retryWorkflow = 'retry_xdrip.yml';
+          const targetId = 51757903818;
+          const repoApi = `${process.env.GITHUB_API_URL}/repos/${process.env.GITHUB_REPOSITORY}`;
+          const repoUrl = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}`;
+          const preview = process.env.PREVIEW === 'true';
+
+          async function api(path, method = 'GET') {
+            const response = await fetch(repoApi + path, {
+              method,
+              headers: {
+                Accept: 'application/vnd.github+json',
+                Authorization: `Bearer ${process.env.GITHUB_TOKEN}`,
+                'X-GitHub-Api-Version': '2022-11-28',
+              },
+              signal: AbortSignal.timeout(15000),
+            });
+            if (!response.ok) {
+              throw new Error(`${method} ${path} returned HTTP ${response.status}`);
+            }
+            return method === 'GET' ? response.json() : undefined;
+          }
+
+          function report(message) {
+            console.log(message);
+            appendFileSync(process.env.GITHUB_STEP_SUMMARY, message + '\n');
+          }
+
+          async function stop(message) {
+            report(message);
+            if (preview) {
+              report('Preview: the retry schedule would be disabled.');
+              return;
+            }
+            await api(`/actions/workflows/${retryWorkflow}/disable`, 'PUT');
+            report('The retry schedule is disabled.');
+          }
+
+          async function jobsFor(run) {
+            const data = await api(`/actions/runs/${run.id}/jobs?filter=latest&per_page=100`);
+            return data.jobs;
+          }
+
+          async function main() {
+            const target = await api(`/actions/runs/${targetId}`);
+            const { workflow_runs: runs } = await api(
+              `/actions/workflows/${buildWorkflow}/runs?branch=master&per_page=50`
+            );
+            const relevantRuns = runs.filter(run => run.run_number >= target.run_number);
+            if (target.status !== 'completed' || relevantRuns.some(run => run.status !== 'completed')) {
+              report('An xDrip4iOS workflow run is already queued or running.');
+              return;
+            }
+
+            const successfulRuns = relevantRuns.filter(run => run.conclusion === 'success');
+            if (target.conclusion === 'success' && !successfulRuns.some(run => run.id === target.id)) {
+              successfulRuns.push(target);
+            }
+            for (const run of successfulRuns) {
+              const build = (await jobsFor(run)).find(job => job.name === 'Build');
+              if (build?.conclusion === 'success' && build.steps.some(
+                step => step.name === 'Fastlane upload to TestFlight' && step.conclusion === 'success'
+              )) {
+                await stop(`[Build #${run.run_number}](${repoUrl}/actions/runs/${run.id}) uploaded to TestFlight.`);
+                return;
+              }
+            }
+
+            const age = Date.now() - Date.parse(target.created_at);
+            if (age >= 29 * 24 * 60 * 60 * 1000 || target.run_attempt >= 50) {
+              await stop('Run #88 is too old or has reached the retry limit.');
+              return;
+            }
+            const jobs = await jobsFor(target);
+            const failedJobs = jobs.filter(job => !['success', 'skipped'].includes(job.conclusion));
+            const [build] = failedJobs;
+            const checkId = build?.check_run_url?.match(/\/check-runs\/(\d+)$/)?.[1];
+            if (failedJobs.length !== 1 || build.name !== 'Build' ||
+                !['cancelled', 'failure', 'timed_out'].includes(build.conclusion) ||
+                build.runner_name || build.steps?.length || !checkId) {
+              await stop('Run #88 needs review. The only failure must be Build waiting for a runner.');
+              return;
+            }
+
+            const annotations = await api(`/check-runs/${checkId}/annotations?per_page=100`);
+            if (!annotations.some(annotation =>
+              annotation.message === 'The job was not acquired by Runner of type hosted even after multiple attempts'
+            )) {
+              await stop('Run #88 needs review. No hosted runner allocation failure was reported.');
+              return;
+            }
+
+            const link = `[Build #88](${repoUrl}/actions/runs/${targetId})`;
+            if (preview) {
+              report(`Preview: would re-run the failed Build job of ${link}.`);
+              return;
+            }
+            await api(`/actions/runs/${targetId}/rerun-failed-jobs`, 'POST');
+            report(`GitHub accepted the retry for ${link}.`);
+          }
+
+          await main();
+          JS
