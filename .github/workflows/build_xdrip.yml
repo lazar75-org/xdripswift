@@ -1,14 +1,17 @@
 name: 4. Build xDrip4iOS
-run-name: Build xDrip4iOS (${{ github.ref_name }})
+run-name: Build xDrip4iOS (${{ github.ref_name }})${{ inputs.monthly_cycle && format(' [monthly {0}]', inputs.monthly_cycle) || '' }}
 on:
   workflow_dispatch:
+    inputs:
+      monthly_cycle:
+        description: Month assigned by the monthly TestFlight workflow
+        type: string
+        required: false
   
   ## Remove the "#" sign from the beginning of the line below to get automated builds on push (code changes in your repository)
   #push:
   
-  schedule:
-    - cron: '0 8 * * 3' # Checks for updates at 08:00 UTC every Wednesday
-    - cron: '0 6 1 * *' # Builds the app on the 1st of every month at 06:00 UTC
+  # Monthly builds are dispatched by monthly_testflight.yml.
 
 env:
   UPSTREAM_REPO: JohanDegraeve/xdripswift
@@ -161,10 +164,9 @@ jobs:
     runs-on: xcode-27
     permissions:
       contents: write
-    if: | # runs if started manually, or if sync schedule is set and enabled and scheduled on the first Saturday each month, or if sync schedule is set and enabled and new commits were found
+    if: |
         github.event_name == 'workflow_dispatch' ||
         (needs.check_alive_and_permissions.outputs.WORKFLOW_PERMISSION == 'true' &&
-          (vars.SCHEDULED_BUILD != 'false' && github.event.schedule == '0 6 1 * *') ||
           (vars.SCHEDULED_SYNC != 'false' && needs.check_latest_from_upstream.outputs.NEW_COMMITS == 'true' )
         )
     steps:
@@ -220,6 +222,21 @@ jobs:
           token: ${{ secrets.GH_PAT }}
           submodules: recursive
           ref: ${{ env.TARGET_BRANCH }}
+
+      - name: Verify the monthly build includes current upstream code
+        if: inputs.monthly_cycle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          upstream_sha=$(gh api "repos/$UPSTREAM_REPO/commits/$UPSTREAM_BRANCH" --jq .sha)
+          build_ref=$(git rev-parse HEAD)
+          behind=$(gh api "repos/$GITHUB_REPOSITORY/compare/$upstream_sha...$build_ref?per_page=1" --jq .behind_by)
+          if [[ "$behind" != '0' ]]; then
+            echo "::error::$TARGET_BRANCH is missing commits from $UPSTREAM_REPO/$UPSTREAM_BRANCH. Review the upstream sync before building."
+            exit 1
+          fi
+          echo "Build commit $build_ref includes upstream $UPSTREAM_REPO@$upstream_sha." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Require passing signed XCTest suite
         shell: bash
