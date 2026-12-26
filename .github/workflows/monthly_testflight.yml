@@ -1,0 +1,147 @@
+name: Monthly TestFlight build and runner retries
+
+on:
+  schedule:
+    # UTC, with the first build due on the first Sunday.
+    - cron: '41 11 * * 0'
+    - cron: '29 4 * * 6'
+    - cron: '49 8 * * 2'
+    - cron: '53 10 * * 4'
+  # Manual runs only preview the schedule.
+  workflow_dispatch:
+
+concurrency:
+  group: monthly-testflight
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+
+jobs:
+  monthly:
+    if: github.repository == 'lazar75-org/xdripswift' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+      SCHEDULED_BUILD: ${{ vars.SCHEDULED_BUILD }}
+    steps:
+      - name: Start this month's build or retry a missing macOS runner
+        run: |
+          node --input-type=module <<'JS'
+          import { appendFileSync } from 'node:fs';
+
+          const repoApi = process.env.GITHUB_API_URL + '/repos/' + process.env.GITHUB_REPOSITORY;
+
+          async function api(path, method = 'GET', body) {
+            const response = await fetch(repoApi + path, {
+              method,
+              headers: {
+                Accept: 'application/vnd.github+json',
+                Authorization: 'Bearer ' + process.env.GITHUB_TOKEN,
+                'Content-Type': 'application/json',
+                'X-GitHub-Api-Version': '2022-11-28',
+              },
+              body: body === undefined ? undefined : JSON.stringify(body),
+              signal: AbortSignal.timeout(15000),
+            });
+            if (!response.ok) throw new Error(method + ' ' + path + ' returned HTTP ' + response.status);
+            if (method === 'GET') return response.json();
+          }
+
+          function report(message) {
+            console.log(message);
+            appendFileSync(process.env.GITHUB_STEP_SUMMARY, message + '\n');
+          }
+
+          async function runMonthlyBuild(config, { api, report }) {
+            const { buildFile, upstream, weekday, now, preview, enabled } = config;
+            const branch = 'master';
+            const earliest = '2027-01-02';
+            const cycle = now.toISOString().slice(0, 7);
+            const today = now.toISOString().slice(0, 10);
+            const day = now.getUTCDate();
+            const firstDay = (month) => 1 + (weekday - new Date(month + '-01T00:00:00Z').getUTCDay() + 7) % 7;
+            const firstDate = (month) => month + '-' + String(firstDay(month)).padStart(2, '0');
+            const workflow = '/actions/workflows/' + buildFile;
+
+            if (preview) {
+              const build = await api(workflow);
+              const upstreamOwner = upstream.split('/')[0];
+              const forkOwner = config.repository.split('/')[0];
+              const comparison = await api('/compare/' + upstreamOwner + ':' + branch + '...' + forkOwner + ':' + branch + '?per_page=1');
+              const nextMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)).toISOString().slice(0, 7);
+              const upcoming = today < earliest ? firstDate('2027-01') : firstDate(day > firstDay(cycle) ? nextMonth : cycle);
+              report('Preview: next monthly start date (UTC) is ' + upcoming + '.');
+              report('Build workflow: ' + build.state + '. Upstream commits missing: ' + comparison.behind_by + '.');
+              if (build.state !== 'active') throw new Error('Enable the existing build workflow before scheduling builds.');
+              return;
+            }
+            if (!enabled || today < earliest || day < firstDay(cycle)) {
+              report('No monthly build is due at this check.');
+              return;
+            }
+
+            const { workflow_runs: runs } = await api(workflow + '/runs?branch=' + branch + '&per_page=100');
+            if (runs.some(run => run.status !== 'completed')) {
+              report('A build workflow run is already queued or running.');
+              return;
+            }
+            const marker = ' [monthly ' + cycle + ']';
+            const target = runs.find(run => run.display_title?.endsWith(marker));
+            if (!target) {
+              if (day > firstDay(cycle) + 7) {
+                report('The initial build window for ' + cycle + ' has closed.');
+                return;
+              }
+              await api(workflow + '/dispatches', 'POST', { ref: branch, inputs: { monthly_cycle: cycle } });
+              report('GitHub accepted the monthly build for ' + cycle + '.');
+              return;
+            }
+
+            const link = '[Build #' + target.run_number + '](' + target.html_url + ')';
+            if (target.conclusion === 'success') {
+              report(link + ' succeeded. This month needs no retry.');
+              return;
+            }
+            if (target.run_attempt >= 6) {
+              report(link + ' reached six attempts for this month.');
+              return;
+            }
+
+            const runPath = '/actions/runs/' + target.id;
+            const { jobs } = await api(runPath + '/jobs?filter=latest&per_page=100');
+            const failed = jobs.filter(job => !['success', 'skipped', 'neutral'].includes(job.conclusion));
+            if (!failed.length) {
+              report(link + ' did not report a macOS runner allocation failure.');
+              return;
+            }
+            for (const job of failed) {
+              const check = job.check_run_url?.match(/\/check-runs\/(\d+)$/)?.[1];
+              const macOS = job.labels?.some(label => /^(macos|xcode)(-|$)/i.test(label));
+              if (!macOS || !check || job.runner_id || job.runner_name || job.steps?.length) {
+                report(link + ' needs review before retrying.');
+                return;
+              }
+              const annotations = await api('/check-runs/' + check + '/annotations?per_page=100');
+              if (!annotations.some(({ message }) => message.includes('The job was not acquired by Runner of type hosted'))) {
+                report(link + ' did not report a macOS runner allocation failure.');
+                return;
+              }
+            }
+            await api(runPath + '/rerun-failed-jobs', 'POST');
+            report('GitHub accepted a retry of the failed jobs for ' + link + '.');
+          }
+
+          await runMonthlyBuild({
+            buildFile: "build_xdrip.yml",
+            upstream: "JohanDegraeve/xdripswift",
+            repository: process.env.GITHUB_REPOSITORY,
+            weekday: 0,
+            now: new Date(),
+            preview: process.env.GITHUB_EVENT_NAME !== 'schedule',
+            enabled: process.env.SCHEDULED_BUILD !== 'false',
+          }, { api, report });
+          JS
